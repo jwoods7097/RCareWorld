@@ -175,10 +175,12 @@ if __name__ == "__main__":
 
             # Compute experiment results
             parse_raw = parse_manual_function_call(code_message)
+            primitive_code_message = rewrite_json_calls(code_message)
             write_log(f"Parsed functions: {parse_raw}\n")
             result = {
                 "prompt": prompt,
                 "code": code_message,
+                "primitive_code": primitive_code_message,
                 "program_length": len(parse_raw),
                 "macro_usage": len([f for f in parse_raw if f[0] not in [schema["name"] for schema in FUNCTION_SCHEMAS]]),
                 "num_macros": len(macros),
@@ -197,7 +199,6 @@ if __name__ == "__main__":
 
             if not args.no_macro:
                 # Append trace to database
-                primitive_code_message = rewrite_json_calls(code_message)
                 parsed_code = parse_manual_function_call(primitive_code_message)
                 write_log(f"Parsed primitive functions: {parsed_code}\n")
                 traces.append({

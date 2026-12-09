@@ -1,207 +1,139 @@
-import re
-import textwrap
+"""Plot the final four Numeric Responses questions for each system.
 
+Install dependencies:
+    python -m pip install matplotlib pandas numpy openpyxl
+
+Run with the workbook in your Downloads folder (the default):
+    python plot_post_questionnaire.py
+
+Or supply a workbook and output path:
+    python plot_post_questionnaire.py "User Study (Responses) (1).xlsx" --output ratings.png
+
+Each bar is the mean of one question across respondents. Error bars show
+plus/minus one SAMPLE standard deviation (ddof=1), not standard error.
+Blank responses are omitted separately for each question.
+"""
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+
+# Save reliably without opening a graphical window.
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
-FILE = "results/User Study (Responses).xlsx"
-SHEET = "Numeric Responses"
-OUTPUT_FILE = "plots/stats.pdf"
 
-df = pd.read_excel(FILE, sheet_name=SHEET)
+CATEGORIES = ["Effectiveness", "Predictability", "Skill Alignment", "Satisfaction"]
+SYSTEM_COLORS = {"Baseline": "#D62728", "SkillComposer": "#1F77B4"}
+QUESTION_MARKERS = ["effective", "predict", "aligned", "satisfaction"]
 
-sus_questions = [
-    "I think that I would like to use this system frequently.",
-    "I found the system unnecessarily complex.",
-    "I thought the system was easy to use.",
-    "I think that I would need the support of a technical person to be able to use this system.",
-    "I found the various functions in this system well-integrated.",
-    "I thought there was too much inconsistency in this system.",
-    "I would imagine that most people would learn to use this system very quickly.",
-    "I found the system very cumbersome to use.",
-    "I felt very confident using the system.",
-    "I needed to learn a lot of things before I could get going with this system.",
-]
 
-other_questions = [
-    "Rate how effective the system was in understanding and executing the commands",
-    "Rate how easy it was to predict the outcome of the system",
-    "Rate how well the robot’s used skills aligned with the task",
-    "Rate your overall satisfaction with the system",
-]
+def read_ratings(workbook):
+    """Return category means, sample SDs, and response counts for each system."""
+    data = pd.read_excel(workbook, sheet_name="Numeric Responses", engine="openpyxl")
+    results = {}
+    for system in SYSTEM_COLORS:
+        columns = [c for c in data.columns if str(c).startswith(f"{system} [")][-4:]
+        # In the supplied workbook these are K:N and Y:AB, respectively.
+        if len(columns) != 4 or not all(
+            marker in str(column).lower()
+            for marker, column in zip(QUESTION_MARKERS, columns)
+        ):
+            raise ValueError(f"Could not identify the final four rating questions for {system}.")
 
-def find_column(system_prefix, question_text):
-    pattern = re.escape(question_text)
-    matches = [c for c in df.columns if c.startswith(system_prefix) and re.search(pattern, c)]
-    if not matches:
-        raise ValueError(f"Could not find column for {system_prefix} / {question_text}")
-    return matches[0]
+        ratings = data.loc[:, columns].apply(pd.to_numeric, errors="raise")
+        ratings.columns = CATEGORIES
+        counts = ratings.count()
+        if (counts < 2).any():
+            raise ValueError(f"Each {system} question needs at least two ratings for sample SD.")
+        if not (ratings.isna() | ratings.ge(1) & ratings.le(7)).all().all():
+            raise ValueError(f"{system} contains ratings outside the expected 1-7 scale.")
 
-def compute_sus_score(row, system_prefix):
-    total = 0.0
-    for i, question in enumerate(sus_questions, start=1):
-        col = find_column(system_prefix, question)
-        response = row[col]
-        if pd.isna(response):
-            return None
+        results[system] = pd.DataFrame({
+            "mean": ratings.mean(),
+            "std": ratings.std(ddof=1),
+            "n": counts,
+        })
+    return results
 
-        response = float(response)
 
-        if i in [1, 3, 5, 7, 9]:
-            total += response - 1
-        else:
-            total += 7 - response
-
-    return total * (100.0 / 60.0)
-
-def mean_and_2sem(values):
-    vals = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
-    if len(vals) == 0:
-        return np.nan, np.nan, 0
-    mean = vals.mean()
-    if len(vals) == 1:
-        return mean, np.nan, 1
-    sem2 = 2 * vals.std(ddof=1) / np.sqrt(len(vals))
-    return mean, sem2, len(vals)
-
-def wrap_labels(labels, width=24):
-    return ["\n".join(textwrap.wrap(label, width=width)) for label in labels]
-
-# ----------------------------
-# SUS scores per participant
-# ----------------------------
-baseline_sus = df.apply(lambda row: compute_sus_score(row, "Baseline"), axis=1)
-skill_sus = df.apply(lambda row: compute_sus_score(row, "SkillComposer"), axis=1)
-
-sus_pairs = pd.DataFrame({
-    "Baseline": baseline_sus,
-    "SkillComposer": skill_sus,
-}).dropna()
-
-sus_baseline_mean, sus_baseline_err, sus_n = mean_and_2sem(sus_pairs["Baseline"])
-sus_skill_mean, sus_skill_err, _ = mean_and_2sem(sus_pairs["SkillComposer"])
-
-# ----------------------------
-# Other 4 questions
-# ----------------------------
-other_rows = []
-for question in other_questions:
-    bcol = find_column("Baseline", question)
-    scol = find_column("SkillComposer", question)
-
-    bmean, berr, n_b = mean_and_2sem(df[bcol])
-    smean, serr, n_s = mean_and_2sem(df[scol])
-
-    other_rows.append({
-        "question": question,
-        "baseline_mean": bmean,
-        "baseline_err": berr,
-        "skill_mean": smean,
-        "skill_err": serr,
-        "n_pairs": min(n_b, n_s),
+def make_plot(results, output):
+    """Create grouped vertical bars with symmetric one-SD error bars."""
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 24,
+        "axes.labelsize": 27,
+        "xtick.labelsize": 24,
+        "ytick.labelsize": 24,
+        "legend.fontsize": 25,
+        "svg.fonttype": "none",
+        "pdf.fonttype": 42,
     })
+    fig, ax = plt.subplots(figsize=(14, 8))
+    fig.subplots_adjust(left=0.11, right=0.98, bottom=0.12, top=0.81)
+    x = np.arange(len(CATEGORIES))
+    width = 0.34
+    bars = []
 
-# ----------------------------
-# Plot
-# ----------------------------
-fig, (ax_top, ax_bottom) = plt.subplots(
-    2,
-    1,
-    figsize=(11, 8),
-    gridspec_kw={"height_ratios": [1, 4], "hspace": 0.12}
-)
+    for i, (system, color) in enumerate(SYSTEM_COLORS.items()):
+        stats = results[system]
+        bars.append(ax.bar(
+            x + (i - 0.5) * (width + 0.04),
+            stats["mean"].to_numpy(),
+            width=width,
+            yerr=stats["std"].to_numpy(),
+            color=color,
+            label=system,
+            capsize=7,
+            error_kw={"ecolor": "black", "elinewidth": 1.8, "capthick": 1.8},
+        ))
 
-# Global title + legend
-fig.suptitle("Post-Questionnaire Ratings", y=0.98, fontsize=24)
+    fig.suptitle("Post-Questionnaire Ratings", fontsize=34, y=0.98)
+    # Anchor the legend to the axes so it stays close to the graph.
+    ax.legend(
+        handles=bars, labels=list(SYSTEM_COLORS),
+        loc="lower center", bbox_to_anchor=(0.5, 1.015),
+        ncol=2, frameon=False, borderaxespad=0,
+    )
+    ax.set_xticks(x, CATEGORIES)
+    ax.set_ylabel("Mean rating (7-point Likert)", labelpad=12)
 
-# ----------------------------
-# Top panel: SUS
-# ----------------------------
-row_pitch = 1.0
-bar_h = 0.34
-offset = 0.18
+    # Use a zero baseline for bar lengths, and show all error bars without
+    # clipping. Mean + SD may exceed 7 even though individual ratings cannot.
+    max_endpoint = max((stats["mean"] + stats["std"]).max() for stats in results.values())
+    ax.set_ylim(0, max(7.5, float(max_endpoint) + 0.35))
+    ax.set_yticks(np.arange(0, 8))
+    ax.set_axisbelow(True)
+    ax.yaxis.grid(True, color="#E5E5E5", linewidth=0.8)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.tick_params(axis="x", length=0, pad=12)
 
-y_top = np.array([0.0])
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=300, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
 
-ax_top.barh(
-    y_top - offset,
-    [sus_baseline_mean],
-    height=bar_h,
-    xerr=[sus_baseline_err],
-    capsize=4,
-    label="Baseline",
-)
 
-ax_top.barh(
-    y_top + offset,
-    [sus_skill_mean],
-    height=bar_h,
-    xerr=[sus_skill_err],
-    capsize=4,
-    label="SkillComposer",
-)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "workbook", type=Path, nargs="?",
+        default=Path("results/User Study (Responses).xlsx"),
+    )
+    parser.add_argument(
+        "--output", type=Path,
+        default=Path("plots/stats.pdf"),
+        help="Output image path (PNG, SVG, or PDF, selected by extension).",
+    )
+    args = parser.parse_args()
+    results = read_ratings(args.workbook)
+    make_plot(results, args.output)
+    print(pd.concat(results, names=["System", "Category"]).to_string(float_format="{:.3f}".format))
+    print(f"\nSaved chart to {args.output.resolve()}")
 
-ax_top.set_yticks([0])
-ax_top.set_yticklabels(["SUS"], fontsize=16)
-ax_top.set_ylim(0.5, -0.5)
-ax_top.set_xlim(0, 100)
-ax_top.set_xticks(range(0, 101, 10))
-ax_top.margins(y=0)
 
-# ----------------------------
-# Bottom panel: other 4 questions
-# ----------------------------
-labels = ["Effectiveness", "Predictability", "Skill Alignment", "Satisfaction"]
-wrapped_labels = labels #wrap_labels(labels, width=28)
-
-baseline_means = [row["baseline_mean"] for row in other_rows]
-baseline_errs = [row["baseline_err"] for row in other_rows]
-skill_means = [row["skill_mean"] for row in other_rows]
-skill_errs = [row["skill_err"] for row in other_rows]
-
-y = np.arange(len(labels)) * row_pitch
-
-ax_bottom.barh(
-    y - offset,
-    baseline_means,
-    height=bar_h,
-    xerr=baseline_errs,
-    capsize=4,
-    label="Baseline",
-)
-
-ax_bottom.barh(
-    y + offset,
-    skill_means,
-    height=bar_h,
-    xerr=skill_errs,
-    capsize=4,
-    label="SkillComposer",
-)
-
-ax_bottom.set_yticks(y)
-ax_bottom.set_yticklabels(wrapped_labels, fontsize=16)
-ax_bottom.set_ylim(y[-1] + 0.5, y[0] - 0.5)
-ax_bottom.margins(y=0)
-
-# Optional: make the x-scale comparable across panels
-ax_bottom.set_xlim(1, 7)
-ax_bottom.set_xticks(range(1, 8))
-
-# One shared legend above both plots
-handles, labels = ax_top.get_legend_handles_labels()
-
-fig.legend(
-    handles,
-    labels,
-    loc="upper center",
-    bbox_to_anchor=(0.5, 0.925),
-    ncol=2,
-    frameon=False,
-    fontsize=12,
-)
-
-plt.subplots_adjust(left=0.2)
-plt.savefig(OUTPUT_FILE, dpi=300, bbox_inches="tight")
-plt.show()
+if __name__ == "__main__":
+    main()
